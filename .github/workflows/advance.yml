@@ -2,57 +2,64 @@ name: Advance Booking Scraper
 
 on:
   schedule:
-    # 02:00 SGT = 18:00 UTC previous day
-    - cron: "0 18 * * *"
-  workflow_dispatch:      # manual trigger
+    - cron: "30 18 * * *"        # 02:30 SGT
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: data-write
+  cancel-in-progress: false
 
 jobs:
   scrape-advance:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
 
-      - name: Install dependencies
-        run: |
-          pip install --quiet cloudscraper requests
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
 
-      - name: Start FlareSolverr (optional fallback)
+      - run: pip install --quiet cloudscraper requests
+
+      - name: Start FlareSolverr
         run: |
           docker run -d --name flaresolverr -p 8191:8191 \
-            -e LOG_LEVEL=info \
-            --restart unless-stopped \
-            ghcr.io/flaresolverr/flaresolverr:latest
-          # give it a few seconds to boot
+            -e LOG_LEVEL=info ghcr.io/flaresolverr/flaresolverr:latest
           sleep 10
 
-      - name: Run advance scraper (today + next 6 days)
+      - name: Scrape advance (tomorrow → +6 days, SGT)
         env:
           FLARESOLVERR_URL: http://localhost:8191/v1
         run: |
           python - <<'PY'
-          import subprocess, datetime, os
-          today = datetime.date.today()
-          for i in range(0, 7):          # 0 = today, 1‑6 = future
+          import datetime, os, subprocess
+          sgt   = datetime.timezone(datetime.timedelta(hours=8))
+          today = datetime.datetime.now(sgt).date()
+          for i in range(1, 7):            # strictly future only
               d = (today + datetime.timedelta(days=i)).isoformat()
-              print(f"--- scraping {d} ---")
-              subprocess.run(["python", "scraper.py"], env={**os.environ, "TARGET_DATE": d}, check=True)
+              print(f"--- advance {d} ---")
+              subprocess.run(["python","scraper.py"],
+                             env={**os.environ,"TARGET_DATE":d}, check=True)
           PY
 
-      - name: Commit & push if changed
+      - name: Commit & push (retry → rebase → force-with-lease)
         run: |
           git config user.name  "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add data/advance
-          if git diff --staged --quiet; then
-            echo "No advance changes."
-          else
-            git commit -m "advance: $(date -u +'%Y-%m-%dT%H:%MZ')"
-            git push
-          fi
+          if git diff --staged --quiet; then echo "no changes"; exit 0; fi
+          git commit -m "advance: $(date -u +'%Y-%m-%dT%H:%MZ')"
+          for i in 1 2 3 4 5; do
+            if git push; then echo "pushed on attempt $i"; exit 0; fi
+            echo "push failed, retry $i"
+            git pull --rebase --autostash origin "${GITHUB_REF_NAME}" || git rebase --abort
+            sleep $((i * 5))
+          done
+          echo "fallback: force-with-lease"
+          git push --force-with-lease
